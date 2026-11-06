@@ -66,6 +66,8 @@ fn check_spec(src: &str, name: &str, leaves: usize) {
             gpath.display()
         );
     };
+    // A checkout with `core.autocrlf` rewrites the golden's line ends; compare the content.
+    let want = want.replace("\r\n", "\n");
     if got != want {
         let diff = got
             .lines()

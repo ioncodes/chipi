@@ -1,0 +1,16 @@
+[package]
+name = "chipi-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Decode and dispatch throughput of the generated Rust decoders over the corpus specs."
+publish = false
+
+[build-dependencies]
+chipi-core.workspace = true
+chipi-backend-rust.workspace = true
+
+[lints]
+workspace = true

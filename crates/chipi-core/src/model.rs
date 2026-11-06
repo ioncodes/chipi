@@ -592,15 +592,14 @@ impl Isa {
     /// backend can emit one routing function per distinct tree instead of one per combination.
     pub fn tree_chain_reads_vars(&self, tree: &Tree) -> bool {
         let names = self.var_names();
-        tree.residuals.iter().any(|r| match r {
-            crate::tree::Residual::Sparse { arms, .. } => arms.iter().any(|a| {
+        tree.residuals.iter().any(|r| {
+            r.arms().iter().any(|a| {
                 a.check_guard
                     && self.instrs[tree.opcodes[a.opcode].instr]
                         .guard
                         .as_ref()
                         .is_some_and(|g| crate::compute::expr_reads_any(g, &names))
-            }),
-            crate::tree::Residual::Keyed { .. } => false,
+            })
         })
     }
 

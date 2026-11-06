@@ -21,7 +21,7 @@ use chipi_core::interp::{
 };
 use chipi_core::model::*;
 use chipi_core::render::{segs_have_sym, FmtSpec, Seg};
-use chipi_core::tree::{Residual, Tree};
+use chipi_core::tree::Tree;
 use chipi_core::Isa;
 use exprgen::{emit_cond, emit_prefix, emit_value, Scope};
 use names::{c_string, cname, computed_method, mask_u64, pascal, ret_type, sanitize};
@@ -467,31 +467,214 @@ fn elem_ty(values: usize) -> &'static str {
     }
 }
 
-fn primary_table(tree: &Tree, suffix: &str) -> String {
+fn primary_table(isa: &Isa, tree: &Tree, suffix: &str) -> String {
     let base = tree.opcode_count();
-    let elem = elem_ty(base + tree.residuals.len());
-
     let mut s = String::new();
+
+    if tree.residuals.is_empty() {
+        let elem = elem_ty(base);
+        let _ = writeln!(
+            s,
+            "static const {elem} PRIMARY{suffix}[{}] = {{",
+            tree.slots.len()
+        );
+        s.push_str(&rows(
+            tree.slots
+                .iter()
+                .map(|slot| slot.table_value(base).to_string()),
+            16,
+        ));
+        s.push_str("};\n\n");
+        return s;
+    }
+
+    let flat = tree.flatten();
+    let id_ty = elem_ty(base + flat.code.len());
+    let handle = handle_ty(isa);
+
+    s.push_str(
+        "// Primary slots: (lo1, w1, lo2, w2) gather the secondary key bits of a word and `off` locates\n\
+         // the slot's block of secondary entries.\n",
+    );
     let _ = writeln!(
         s,
-        "static const {elem} PRIMARY{suffix}[{}] = {{",
-        tree.slots.len()
+        "struct PrimaryDesc{suffix} {{ uint8_t lo1, w1, lo2, w2; uint32_t off; }};"
     );
+    let _ = writeln!(
+        s,
+        "static const PrimaryDesc{suffix} PRIMARY{suffix}[{}] = {{",
+        flat.descs.len()
+    );
+    s.push_str(&rows(
+        flat.descs
+            .iter()
+            .map(|d| format!("{{{},{},{},{},{}}}", d.lo1, d.w1, d.lo2, d.w2, d.off)),
+        8,
+    ));
+    s.push_str("};\n\n");
 
+    let _ = writeln!(
+        s,
+        "// Secondary entries: `id` when `(word & mask) == val`, else invalid. Ids of {base} or more\n\
+         // select an entry that needs its own code (a chain, a guard or a nested table)."
+    );
+    let _ = writeln!(
+        s,
+        "struct SecEntry{suffix} {{ {handle} mask, val; {id_ty} id; }};"
+    );
+    let _ = writeln!(
+        s,
+        "static const SecEntry{suffix} SEC{suffix}[{}] = {{",
+        flat.entries.len()
+    );
+    s.push_str(&rows(
+        flat.entries
+            .iter()
+            .map(|e| format!("{{{:#x}u,{:#x}u,{}}}", e.mask, e.val, e.id)),
+        8,
+    ));
+    s.push_str("};\n\n");
+    s
+}
+
+/// Comma-separated items, `per_line` to a line, every line terminated.
+fn rows(items: impl Iterator<Item = String>, per_line: usize) -> String {
     let mut row = String::new();
-    for (i, slot) in tree.slots.iter().enumerate() {
-        let v = slot.table_value(base);
-        row.push_str(&format!("{v},"));
-        if i % 16 == 15 {
+    let mut n = 0;
+    for item in items {
+        row.push_str(&item);
+        row.push(',');
+        n += 1;
+        if n % per_line == 0 {
             row.push('\n');
         }
     }
     if !row.ends_with('\n') {
         row.push('\n');
     }
+    row
+}
 
-    s.push_str(&row);
-    s.push_str("};\n\n");
+/// The `&& guard` suffix of a chain arm's condition, or nothing when the arm is unguarded.
+fn arm_guard(
+    isa: &Isa,
+    tree: &Tree,
+    a: &chipi_core::tree::SparseArm,
+    subst: &[(String, u64, u16)],
+    ctx_vars: &[(String, String, u16)],
+) -> String {
+    isa.sparse_arm_guard(tree, a)
+        .map(|g| {
+            let inst = &isa.instrs[tree.opcodes[a.opcode].instr];
+            let g = chipi_core::compute::subst_vars(g, subst);
+            let scope = Scope::Computed {
+                fields: &inst.fields,
+                window: isa.window_bits(),
+                base: "word",
+                vars: ctx_vars,
+            };
+            format!(" && (({}) != 0)", emit_value(&g, &scope))
+        })
+        .unwrap_or_default()
+}
+
+/// The index expression of a secondary table key over `word`.
+fn key_index(key: &chipi_core::tree::TableKey) -> String {
+    let part = |p: &chipi_core::tree::SelKey| {
+        format!(
+            "(((uint64_t)word >> {}) & {:#x}u)",
+            p.range.lo,
+            mask_u64(p.range.width())
+        )
+    };
+    match key.parts.as_slice() {
+        [one] => part(one),
+        [hi, lo] => format!("({} << {}) | {}", part(hi), lo.range.width(), part(lo)),
+        _ => unreachable!("a table key has one or two parts"),
+    }
+}
+
+/// The statements of one entry that needs more than a lookup (every path returns), indented
+/// `depth` levels. Nested tables look up the shared `sec` array at their own offset.
+#[allow(clippy::too_many_arguments)]
+fn code_body(
+    isa: &Isa,
+    tree: &Tree,
+    flat: &chipi_core::tree::Flat<'_>,
+    sec: &str,
+    j: usize,
+    depth: usize,
+    subst: &[(String, u64, u16)],
+    ctx_vars: &[(String, String, u16)],
+) -> String {
+    use chipi_core::tree::Code;
+
+    let base = tree.opcode_count();
+    let ind = "    ".repeat(depth);
+    let mut s = String::new();
+    match &flat.code[j] {
+        Code::Keyed { key, arms, default } => {
+            let _ = writeln!(
+                s,
+                "{ind}switch (((uint64_t)word >> {}) & {:#x}u) {{ /* residual `{}` */",
+                key.range.lo,
+                mask_u64(key.range.width()),
+                key.name
+            );
+            for (kv, id) in arms.iter() {
+                let _ = writeln!(s, "{ind}case {kv:#x}: return {};", id_const(tree, *id));
+            }
+            let _ = writeln!(s, "{ind}default: return {};", id_const(tree, *default));
+            let _ = writeln!(s, "{ind}}}");
+        }
+        Code::Chain(arms) => {
+            for a in arms.iter() {
+                let guard = arm_guard(isa, tree, a, subst, ctx_vars);
+                let _ = writeln!(
+                    s,
+                    "{ind}if (((uint64_t)word & {:#x}u) == {:#x}u{guard}) return {};",
+                    a.mask,
+                    a.val,
+                    id_const(tree, a.opcode)
+                );
+            }
+            let _ = writeln!(s, "{ind}return OP_INVALID;");
+        }
+        Code::Table { key, off } => {
+            let _ = writeln!(
+                s,
+                "{ind}uint64_t k{depth} = {}; /* nested table `{}` */",
+                key_index(key),
+                key.name()
+            );
+            let _ = writeln!(
+                s,
+                "{ind}const SecEntry{sfx}& e{depth} = {sec}[{off} + k{depth}];",
+                sfx = &sec["SEC".len()..]
+            );
+            let _ = writeln!(
+                s,
+                "{ind}if (e{depth}.id < {base}) return (((uint64_t)word & e{depth}.mask) == e{depth}.val) ? (int)e{depth}.id : OP_INVALID;"
+            );
+            let _ = writeln!(s, "{ind}switch (e{depth}.id) {{");
+            for sentinel in flat.sentinels(*off, 1 << key.width(), base) {
+                let _ = writeln!(s, "{ind}case {sentinel}: {{");
+                s.push_str(&code_body(
+                    isa,
+                    tree,
+                    flat,
+                    sec,
+                    sentinel - base,
+                    depth + 1,
+                    subst,
+                    ctx_vars,
+                ));
+                let _ = writeln!(s, "{ind}}}");
+            }
+            let _ = writeln!(s, "{ind}default: return OP_INVALID;");
+            let _ = writeln!(s, "{ind}}}");
+        }
+    }
     s
 }
 
@@ -519,57 +702,35 @@ fn routing_body(
         return s;
     }
 
-    let _ = writeln!(s, "    unsigned slot = {table}[primary];");
-    s.push_str("    switch (slot) {\n");
-    for (ri, r) in tree.residuals.iter().enumerate() {
-        let sentinel = base + ri;
-        match r {
-            Residual::Keyed {
-                key, arms, default, ..
-            } => {
-                let k_lo = key.range.lo;
-                let k_mask = mask_u64(key.range.width());
-
-                let _ = writeln!(
-                    s,
-                    "    case {sentinel}: switch (((uint64_t)word >> {k_lo}) & {k_mask:#x}u) {{"
-                );
-                for (kv, id) in arms {
-                    let _ = writeln!(s, "        case {kv:#x}: return {};", id_const(tree, *id));
-                }
-                let _ = writeln!(s, "        default: return {};", id_const(tree, *default));
-                s.push_str("    }\n");
-            }
-            Residual::Sparse { arms, .. } => {
-                let _ = writeln!(s, "    case {sentinel}: {{");
-                for a in arms {
-                    let guard = isa
-                        .sparse_arm_guard(tree, a)
-                        .map(|g| {
-                            let inst = &isa.instrs[tree.opcodes[a.opcode].instr];
-                            let g = chipi_core::compute::subst_vars(g, subst);
-                            let scope = Scope::Computed {
-                                fields: &inst.fields,
-                                window: isa.window_bits(),
-                                base: "word",
-                                vars: ctx_vars,
-                            };
-                            format!(" && (({}) != 0)", emit_value(&g, &scope))
-                        })
-                        .unwrap_or_default();
-                    let _ = writeln!(
-                        s,
-                        "        if (((uint64_t)word & {:#x}u) == {:#x}u{guard}) return {};",
-                        a.mask,
-                        a.val,
-                        id_const(tree, a.opcode)
-                    );
-                }
-                s.push_str("        return OP_INVALID;\n    }\n");
-            }
-        }
+    let sec = table.replace("PRIMARY", "SEC");
+    let sfx = &table["PRIMARY".len()..];
+    let flat = tree.flatten();
+    let _ = writeln!(s, "    const PrimaryDesc{sfx}& d = {table}[primary];");
+    let _ = writeln!(
+        s,
+        "    uint64_t k = ((((uint64_t)word >> d.lo1) & ((1ull << d.w1) - 1)) << d.w2) | (((uint64_t)word >> d.lo2) & ((1ull << d.w2) - 1));"
+    );
+    let _ = writeln!(s, "    const SecEntry{sfx}& e = {sec}[d.off + k];");
+    let _ = writeln!(
+        s,
+        "    if (e.id < {base}) return (((uint64_t)word & e.mask) == e.val) ? (int)e.id : OP_INVALID;"
+    );
+    s.push_str("    switch (e.id) {\n");
+    for sentinel in flat.top_sentinels(base) {
+        let _ = writeln!(s, "    case {sentinel}: {{");
+        s.push_str(&code_body(
+            isa,
+            tree,
+            &flat,
+            &sec,
+            sentinel - base,
+            2,
+            subst,
+            ctx_vars,
+        ));
+        s.push_str("    }\n");
     }
-    s.push_str("    default: return (int)slot;\n    }\n");
+    s.push_str("    default: return OP_INVALID;\n    }\n");
     s
 }
 
@@ -617,7 +778,7 @@ fn classify(isa: &Isa, m: &Model) -> String {
             .collect();
 
         for (t, tree) in isa.mode_trees.iter().enumerate() {
-            s.push_str(&primary_table(tree, &format!("_{t}")));
+            s.push_str(&primary_table(isa, tree, &format!("_{t}")));
 
             if !chain_reads[t] {
                 let first = isa.combo_tree.iter().position(|&x| x == t).unwrap_or(0);
@@ -709,7 +870,7 @@ fn classify(isa: &Isa, m: &Model) -> String {
         return s;
     }
 
-    s.push_str(&primary_table(&isa.tree, ""));
+    s.push_str(&primary_table(isa, &isa.tree, ""));
 
     // Word-level classify folds every decode variable to its default, matching the oracle's
     // `decode(word)` (this backend has no prefix scan, so there is no runtime context).
@@ -1033,16 +1194,12 @@ fn ops_dispatch(isa: &Isa, m: &Model) -> String {
         ("", "")
     };
 
-    let _ = writeln!(
-        s,
-        "static inline void dispatch_ops({cp}Ops& h, Instruction inst) {{"
-    );
-    let _ = writeln!(s, "    switch (classify({ca}inst)) {{");
+    let mut arms = String::new();
     for &idx in &isa.instr_order() {
         let inst = &isa.instrs[idx];
         if let Some(group) = grouped.get(&inst.name) {
             let _ = writeln!(
-                s,
+                arms,
                 "    case OP_{}: h.{}({}Kind::{}, inst); break;",
                 cname(&inst.name),
                 ident(group),
@@ -1051,20 +1208,46 @@ fn ops_dispatch(isa: &Isa, m: &Model) -> String {
             );
         } else {
             let _ = writeln!(
-                s,
+                arms,
                 "    case OP_{}: h.{}(inst); break;",
                 cname(&inst.name),
                 ident(&inst.name)
             );
         }
     }
-    s.push_str("    default: h.on_invalid(inst); break;\n    }\n}\n\n");
+    arms.push_str("    default: h.on_invalid(inst); break;\n");
+
+    let _ = writeln!(
+        s,
+        "static inline void dispatch_ops({cp}Ops& h, Instruction inst) {{"
+    );
+    let _ = writeln!(s, "    switch (classify({ca}inst)) {{");
+    s.push_str(&arms);
+    s.push_str("    }\n}\n\n");
 
     let _ = writeln!(
         s,
         "static inline uint8_t run_ops({cp}Ops& h, {handle} word) {{"
     );
     let _ = writeln!(s, "    dispatch_ops({ca}h, (Instruction)word);");
+    s.push_str("    return inst_len(word);\n}\n\n");
+
+    s.push_str(
+        "// Static dispatch: `H` provides the same handlers as `Ops` as ordinary member functions\n\
+         // (no base class, no vtable), so the compiler can inline them into the switch.\n",
+    );
+    let _ = writeln!(
+        s,
+        "template <class H>\nstatic inline void dispatch_ops_static({cp}H& h, Instruction inst) {{"
+    );
+    let _ = writeln!(s, "    switch (classify({ca}inst)) {{");
+    s.push_str(&arms);
+    s.push_str("    }\n}\n\n");
+    let _ = writeln!(
+        s,
+        "template <class H>\nstatic inline uint8_t run_ops_static({cp}H& h, {handle} word) {{"
+    );
+    let _ = writeln!(s, "    dispatch_ops_static({ca}h, (Instruction)word);");
     s.push_str("    return inst_len(word);\n}\n\n");
 
     s
@@ -1677,69 +1860,56 @@ fn disasm_ctx_support_cpp(isa: &Isa, m: &Model) -> String {
         }
     }
 
-    // stream_len, id-keyed so callers already holding an opcode id skip the re-classify.
+    // stream_len, id-keyed so callers already holding an opcode id skip the re-classify. The
+    // lengths are a table over opcode ids (and mode combinations when a fetch width varies).
     let (lp, la) = if m.modal {
         ("unsigned combo, ", "combo, ")
     } else {
         ("", "")
     };
-    let combos = if m.modal {
-        isa.mode_combos() as usize
-    } else {
-        1
-    };
-    let per_inst: Vec<(usize, Vec<usize>)> = isa
-        .instr_order()
+    let lens = stream_len_table(isa, m, wb);
+    let n = isa.tree.opcode_count();
+    let rows: Vec<String> = lens
         .iter()
-        .map(|&idx| {
-            let inst = &isa.instrs[idx];
-            let extras = (0..combos)
-                .map(|c| fetched_bytes_combo(isa, inst, c as u64))
-                .collect();
-            (idx, extras)
+        .map(|row| {
+            row.iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
         })
         .collect();
-    // A combo-independent table never reads the combo; drop the parameter name then.
-    let combo_used = per_inst
-        .iter()
-        .any(|(_, extras)| !extras.iter().all(|&e| e == extras[0]));
-    let id_lp = if m.modal && !combo_used {
-        "unsigned, "
+    if lens.len() > 1 {
+        s.push_str(
+            "// Total byte length of each opcode (window + fetched operands), per mode combination.\n",
+        );
+        let _ = writeln!(
+            s,
+            "static const uint8_t OPCODE_STREAM_LEN[{}][{n}] = {{",
+            lens.len()
+        );
+        for row in &rows {
+            let _ = writeln!(s, "    {{{row}}},");
+        }
+        s.push_str("};\n\n");
+        s.push_str("// Total byte length of opcode `id` (window + fetched operands).\n");
+        s.push_str(
+            "static inline uint8_t stream_len_of(unsigned combo, int id) { return OPCODE_STREAM_LEN[combo][id]; }\n\n",
+        );
     } else {
-        lp
-    };
-
-    s.push_str("// Total byte length of opcode `id` (window + fetched operands).\n");
-    let _ = writeln!(s, "static inline uint8_t stream_len_of({id_lp}int id) {{");
-    s.push_str("    switch (id) {\n");
-    for (idx, extras) in &per_inst {
-        let inst = &isa.instrs[*idx];
-        if extras.iter().all(|&e| e == 0) {
-            continue;
-        }
-        if extras.iter().all(|&e| e == extras[0]) {
-            let _ = writeln!(
-                s,
-                "    case OP_{}: return {};",
-                cname(&inst.name),
-                wb + extras[0]
-            );
-        } else {
-            // Mode-dependent fetch widths: one arm per combination.
-            let arms: Vec<String> = extras
-                .iter()
-                .enumerate()
-                .map(|(c, e)| format!("case {c}: return {};", wb + e))
-                .collect();
-            let _ = writeln!(
-                s,
-                "    case OP_{}: switch (combo) {{ {} default: return {wb}; }}",
-                cname(&inst.name),
-                arms.join(" ")
-            );
-        }
+        s.push_str("// Total byte length of each opcode (window + fetched operands).\n");
+        let _ = writeln!(
+            s,
+            "static const uint8_t OPCODE_STREAM_LEN[{n}] = {{{}}};\n",
+            rows[0]
+        );
+        // A combo-independent table never reads the combo; drop the parameter name then.
+        let id_lp = if m.modal { "unsigned, " } else { "" };
+        s.push_str("// Total byte length of opcode `id` (window + fetched operands).\n");
+        let _ = writeln!(
+            s,
+            "static inline uint8_t stream_len_of({id_lp}int id) {{ return OPCODE_STREAM_LEN[id]; }}\n"
+        );
     }
-    let _ = writeln!(s, "    default: return {wb};\n    }}\n}}\n");
 
     s.push_str("// Total byte length of the instruction at `word` (window + fetched operands).\n");
     let _ = writeln!(
@@ -1747,6 +1917,32 @@ fn disasm_ctx_support_cpp(isa: &Isa, m: &Model) -> String {
         "static inline uint8_t stream_len({lp}{handle} word) {{ return stream_len_of({la}classify({la}word)); }}\n"
     );
     s
+}
+
+/// Total byte length per opcode id (window + fetched operands): one row per mode combination
+/// when a fetch width depends on the combination, else a single row.
+fn stream_len_table(isa: &Isa, m: &Model, wb: usize) -> Vec<Vec<usize>> {
+    let combos = if m.modal { isa.mode_combos() } else { 1 };
+    let rows: Vec<Vec<usize>> = (0..combos)
+        .map(|c| {
+            isa.tree
+                .opcodes
+                .iter()
+                .map(|op| {
+                    if op.instr == usize::MAX {
+                        wb
+                    } else {
+                        wb + fetched_bytes_combo(isa, &isa.instrs[op.instr], c)
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    if rows.iter().all(|r| *r == rows[0]) {
+        vec![rows[0].clone()]
+    } else {
+        rows
+    }
 }
 
 /// A synthetic unsigned 64bit type for template placeholders that name a decode variable rather

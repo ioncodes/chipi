@@ -42,7 +42,7 @@ jobs:
         run: cargo test --workspace --locked
       - name: Verify crate archives
         if: matrix.toolchain == 'stable'
-        run: cargo package --workspace --locked
+        run: cargo package --workspace --exclude chipi-bench --locked
 
   vscode:
     name: VS Code extension

@@ -63,6 +63,68 @@ pub fn decode_mode(isa: &Isa, combo: usize, word: u64) -> Decoded {
     decode_with(isa, isa.tree_for(combo), word, vars)
 }
 
+/// The first chain arm matching `word`, or 0. A guard-checked arm only matches when its leaf's
+/// guard passes; failure falls through to the next arm.
+fn walk_chain(
+    isa: &Isa,
+    tree: &Tree,
+    arms: &[crate::tree::SparseArm],
+    word: u64,
+    vars: &[(String, u64)],
+) -> usize {
+    arms.iter()
+        .find(|a| {
+            if (word & a.mask) != a.val {
+                return false;
+            }
+            if !a.check_guard {
+                return true;
+            }
+            let inst = &isa.instrs[tree.opcodes[a.opcode].instr];
+            match &inst.guard {
+                Some(g) => eval_in_word(isa, g, inst, word, None, vars) != 0,
+                None => true,
+            }
+        })
+        .map(|a| a.opcode)
+        .unwrap_or(0)
+}
+
+/// Look `word` up in a secondary table and resolve the entry it lands on.
+fn walk_table(
+    isa: &Isa,
+    tree: &Tree,
+    key: &crate::tree::TableKey,
+    entries: &[crate::tree::Node],
+    word: u64,
+    vars: &[(String, u64)],
+    path: &mut Vec<String>,
+) -> usize {
+    use crate::tree::Node;
+
+    let k = key.index(word);
+    path.push(format!(
+        "{} = {k:#x}  [secondary table, {}]",
+        key.name(),
+        crate::tree::Lowering::Table.label()
+    ));
+    match &entries[k as usize] {
+        Node::Invalid => 0,
+        Node::Leaf(id) => *id,
+        Node::Chain(arms) => {
+            let id = walk_chain(isa, tree, arms, word, vars);
+            let name = if id == 0 {
+                "invalid"
+            } else {
+                &tree.opcodes[id].name
+            };
+            path.push(format!("[entry verify chain] -> {name}"));
+            id
+        }
+        Node::Table { key, entries } => walk_table(isa, tree, key, entries, word, vars, path),
+    }
+}
+
 fn decode_with(isa: &Isa, tree: &Tree, word: u64, vars: &[(String, u64)]) -> Decoded {
     let mut path = Vec::new();
 
@@ -98,25 +160,7 @@ fn decode_with(isa: &Isa, tree: &Tree, word: u64, vars: &[(String, u64)]) -> Dec
                 id
             }
             Residual::Sparse { lowering, arms } => {
-                // A guard-checked arm only matches when its leaf's guard passes; failure falls
-                // through to the next arm.
-                let id = arms
-                    .iter()
-                    .find(|a| {
-                        if (word & a.mask) != a.val {
-                            return false;
-                        }
-                        if !a.check_guard {
-                            return true;
-                        }
-                        let inst = &isa.instrs[tree.opcodes[a.opcode].instr];
-                        match &inst.guard {
-                            Some(g) => eval_in_word(isa, g, inst, word, None, vars) != 0,
-                            None => true,
-                        }
-                    })
-                    .map(|a| a.opcode)
-                    .unwrap_or(0);
+                let id = walk_chain(isa, tree, arms, word, vars);
                 let name = if id == 0 {
                     "invalid"
                 } else {
@@ -127,6 +171,9 @@ fn decode_with(isa: &Isa, tree: &Tree, word: u64, vars: &[(String, u64)]) -> Dec
                     lowering.label()
                 ));
                 id
+            }
+            Residual::Table { key, entries } => {
+                walk_table(isa, tree, key, entries, word, vars, &mut path)
             }
         },
     };

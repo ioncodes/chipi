@@ -140,7 +140,9 @@ mod tests {
                 assert_eq!(key.name, "funct");
                 assert_eq!(arms.len(), 5);
             }
-            Residual::Sparse { .. } => panic!("MIPS funct should be a keyed residual"),
+            Residual::Sparse { .. } | Residual::Table { .. } => {
+                panic!("MIPS funct should be a keyed residual")
+            }
         }
     }
 

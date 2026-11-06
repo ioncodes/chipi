@@ -24,7 +24,7 @@ use chipi_core::interp::{
 };
 use chipi_core::model::*;
 use chipi_core::render::{segs_have_sym, FmtSpec, Seg};
-use chipi_core::tree::{Residual, Tree};
+use chipi_core::tree::Tree;
 use chipi_core::Isa;
 use exprgen::{emit_cond, emit_prefix, emit_value, width_mask, Scope};
 use names::{cname, comp_acc, pascal, sanitize};
@@ -436,17 +436,136 @@ fn preamble(isa: &Isa, m: &Model) -> String {
     s
 }
 
-/// A dense primary table as a Python list literal.
+/// The primary table as Python list literals: a plain id list when every slot is direct, else
+/// descriptor tuples over a flat list of secondary `(mask, val, id)` entries.
 fn primary_table(tree: &Tree, suffix: &str) -> String {
     let base = tree.opcode_count();
 
-    let mut row = String::new();
-    for slot in &tree.slots {
-        let v = slot.table_value(base);
-        let _ = write!(row, "{v},");
+    if tree.residuals.is_empty() {
+        let mut row = String::new();
+        for slot in &tree.slots {
+            let v = slot.table_value(base);
+            let _ = write!(row, "{v},");
+        }
+        return format!("_PRIMARY{suffix} = [{row}]\n\n");
     }
 
-    format!("_PRIMARY{suffix} = [{row}]\n\n")
+    let flat = tree.flatten();
+    let mut s = String::new();
+    let mut row = String::new();
+    for d in &flat.descs {
+        let _ = write!(row, "({},{},{},{},{}),", d.lo1, d.w1, d.lo2, d.w2, d.off);
+    }
+    let _ = writeln!(s, "_PRIMARY{suffix} = [{row}]\n");
+    let mut row = String::new();
+    for e in &flat.entries {
+        let _ = write!(row, "({:#x},{:#x},{}),", e.mask, e.val, e.id);
+    }
+    let _ = writeln!(s, "_SEC{suffix} = [{row}]\n");
+    s
+}
+
+/// The `and guard` suffix of a chain arm's condition, or nothing when the arm is unguarded.
+fn arm_guard(
+    isa: &Isa,
+    tree: &Tree,
+    a: &chipi_core::tree::SparseArm,
+    subst: &[(String, u64, u16)],
+    ctx_vars: &[(String, String, u16)],
+) -> String {
+    isa.sparse_arm_guard(tree, a)
+        .map(|g| {
+            let inst = &isa.instrs[tree.opcodes[a.opcode].instr];
+            let g = chipi_core::compute::subst_vars(g, subst);
+            let scope = Scope::Computed {
+                fields: &inst.fields,
+                window: isa.window_bits(),
+                base: "word",
+                vars: ctx_vars,
+            };
+            format!(" and (({}) != 0)", emit_value(&g, &scope))
+        })
+        .unwrap_or_default()
+}
+
+/// The index expression of a secondary table key over `word`.
+fn key_index(key: &chipi_core::tree::TableKey) -> String {
+    let part = |p: &chipi_core::tree::SelKey| {
+        format!("((word >> {}) & {})", p.range.lo, mask64(p.range.width()))
+    };
+    match key.parts.as_slice() {
+        [one] => part(one),
+        [hi, lo] => format!("({} << {}) | {}", part(hi), lo.range.width(), part(lo)),
+        _ => unreachable!("a table key has one or two parts"),
+    }
+}
+
+/// The statements of one entry that needs more than a lookup (every path returns), indented
+/// `depth` levels. Nested tables look up the shared `sec` list at their own offset.
+#[allow(clippy::too_many_arguments)]
+fn code_body(
+    isa: &Isa,
+    tree: &Tree,
+    flat: &chipi_core::tree::Flat<'_>,
+    sec: &str,
+    j: usize,
+    depth: usize,
+    subst: &[(String, u64, u16)],
+    ctx_vars: &[(String, String, u16)],
+) -> String {
+    use chipi_core::tree::Code;
+
+    let base = tree.opcode_count();
+    let ind = "    ".repeat(depth);
+    let mut s = String::new();
+    match &flat.code[j] {
+        Code::Keyed { key, arms, default } => {
+            let _ = writeln!(
+                s,
+                "{ind}k{depth} = (word >> {}) & {}",
+                key.range.lo,
+                mask64(key.range.width())
+            );
+            for (kv, id) in arms.iter() {
+                let _ = writeln!(s, "{ind}if k{depth} == {kv:#x}: return {id}");
+            }
+            let _ = writeln!(s, "{ind}return {default}");
+        }
+        Code::Chain(arms) => {
+            for a in arms.iter() {
+                let guard = arm_guard(isa, tree, a, subst, ctx_vars);
+                let _ = writeln!(
+                    s,
+                    "{ind}if (word & {:#x}) == {:#x}{guard}: return {}",
+                    a.mask, a.val, a.opcode
+                );
+            }
+            let _ = writeln!(s, "{ind}return 0");
+        }
+        Code::Table { key, off } => {
+            let _ = writeln!(s, "{ind}k{depth} = {}", key_index(key));
+            let _ = writeln!(s, "{ind}e{depth} = {sec}[{off} + k{depth}]");
+            let _ = writeln!(
+                s,
+                "{ind}if e{depth}[2] < {base}: return e{depth}[2] if (word & e{depth}[0]) == e{depth}[1] else 0"
+            );
+            for sentinel in flat.sentinels(*off, 1 << key.width(), base) {
+                let _ = writeln!(s, "{ind}if e{depth}[2] == {sentinel}:");
+                s.push_str(&code_body(
+                    isa,
+                    tree,
+                    flat,
+                    sec,
+                    sentinel - base,
+                    depth + 1,
+                    subst,
+                    ctx_vars,
+                ));
+            }
+            let _ = writeln!(s, "{ind}return 0");
+        }
+    }
+    s
 }
 
 /// The body of a routing function (statements with 4-space indent, no `def` line).
@@ -471,53 +590,32 @@ fn routing_body(
         return s;
     }
 
-    let _ = writeln!(s, "    slot = {table}[primary]");
-
-    for (ri, r) in tree.residuals.iter().enumerate() {
-        let sentinel = base + ri;
-        let _ = writeln!(s, "    if slot == {sentinel}:");
-
-        match r {
-            Residual::Keyed {
-                key, arms, default, ..
-            } => {
-                let k_lo = key.range.lo;
-                let k_mask = mask64(key.range.width());
-
-                let _ = writeln!(s, "        k = (word >> {k_lo}) & {k_mask}");
-                for (kv, id) in arms {
-                    let _ = writeln!(s, "        if k == {kv:#x}: return {id}");
-                }
-                let _ = writeln!(s, "        return {default}");
-            }
-            Residual::Sparse { arms, .. } => {
-                for a in arms {
-                    let guard = isa
-                        .sparse_arm_guard(tree, a)
-                        .map(|g| {
-                            let inst = &isa.instrs[tree.opcodes[a.opcode].instr];
-                            let g = chipi_core::compute::subst_vars(g, subst);
-                            let scope = Scope::Computed {
-                                fields: &inst.fields,
-                                window: isa.window_bits(),
-                                base: "word",
-                                vars: ctx_vars,
-                            };
-                            format!(" and (({}) != 0)", emit_value(&g, &scope))
-                        })
-                        .unwrap_or_default();
-                    let _ = writeln!(
-                        s,
-                        "        if (word & {:#x}) == {:#x}{guard}: return {}",
-                        a.mask, a.val, a.opcode
-                    );
-                }
-                s.push_str("        return 0\n");
-            }
-        }
+    let sec = table.replace("PRIMARY", "SEC");
+    let flat = tree.flatten();
+    let _ = writeln!(s, "    d = {table}[primary]");
+    let _ = writeln!(
+        s,
+        "    k = (((word >> d[0]) & ((1 << d[1]) - 1)) << d[3]) | ((word >> d[2]) & ((1 << d[3]) - 1))"
+    );
+    let _ = writeln!(s, "    e = {sec}[d[4] + k]");
+    let _ = writeln!(
+        s,
+        "    if e[2] < {base}: return e[2] if (word & e[0]) == e[1] else 0"
+    );
+    for sentinel in flat.top_sentinels(base) {
+        let _ = writeln!(s, "    if e[2] == {sentinel}:");
+        s.push_str(&code_body(
+            isa,
+            tree,
+            &flat,
+            &sec,
+            sentinel - base,
+            2,
+            subst,
+            ctx_vars,
+        ));
     }
-
-    s.push_str("    return slot\n");
+    s.push_str("    return 0\n");
     s
 }
 
@@ -1518,37 +1616,41 @@ fn disasm_ctx_support_py(isa: &Isa, m: &Model) -> String {
         }
     }
 
-    // stream_len, id-keyed so callers already holding an opcode id skip the re-classify.
+    // stream_len, id-keyed so callers already holding an opcode id skip the re-classify. The
+    // lengths are a table over opcode ids (and mode combinations when a fetch width varies).
     let args = if m.modal { "combo, " } else { "" };
-    let _ = writeln!(s, "def stream_len_of({args}op):");
-    s.push_str("    \"\"\"Total byte length of opcode `op` (window + fetched operands).\"\"\"\n");
-    let combos = if m.modal {
-        isa.mode_combos() as usize
+    let lens = stream_len_table(isa, m, wb);
+    let rows: Vec<String> = lens
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .collect();
+    if lens.len() > 1 {
+        let _ = writeln!(
+            s,
+            "_STREAM_LEN = [{}]\n",
+            rows.iter()
+                .map(|r| format!("[{r}]"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        s.push_str("def stream_len_of(combo, op):\n");
+        s.push_str(
+            "    \"\"\"Total byte length of opcode `op` (window + fetched operands).\"\"\"\n",
+        );
+        s.push_str("    return _STREAM_LEN[combo][op]\n\n");
     } else {
-        1
-    };
-    let ids = opcode_ids(isa);
-    for &idx in &isa.instr_order() {
-        let inst = &isa.instrs[idx];
-        let extras: Vec<usize> = (0..combos)
-            .map(|c| fetched_bytes_combo(isa, inst, c as u64))
-            .collect();
-        if extras.iter().all(|&e| e == 0) {
-            continue;
-        }
-        let _ = writeln!(s, "    if op == {}:", ids[idx]);
-        if extras.iter().all(|&e| e == extras[0]) {
-            let _ = writeln!(s, "        return {}", wb + extras[0]);
-        } else {
-            // Mode-dependent fetch widths: one arm per combination.
-            for (c, e) in extras.iter().enumerate() {
-                let _ = writeln!(s, "        if combo == {c}:");
-                let _ = writeln!(s, "            return {}", wb + e);
-            }
-            let _ = writeln!(s, "        return {wb}");
-        }
+        let _ = writeln!(s, "_STREAM_LEN = [{}]\n", rows[0]);
+        let _ = writeln!(s, "def stream_len_of({args}op):");
+        s.push_str(
+            "    \"\"\"Total byte length of opcode `op` (window + fetched operands).\"\"\"\n",
+        );
+        s.push_str("    return _STREAM_LEN[op]\n\n");
     }
-    let _ = writeln!(s, "    return {wb}\n");
 
     let _ = writeln!(s, "def stream_len({args}word):");
     s.push_str(
@@ -1556,6 +1658,32 @@ fn disasm_ctx_support_py(isa: &Isa, m: &Model) -> String {
     );
     let _ = writeln!(s, "    return stream_len_of({args}classify({args}word))\n");
     s
+}
+
+/// Total byte length per opcode id (window + fetched operands): one row per mode combination
+/// when a fetch width depends on the combination, else a single row.
+fn stream_len_table(isa: &Isa, m: &Model, wb: usize) -> Vec<Vec<usize>> {
+    let combos = if m.modal { isa.mode_combos() } else { 1 };
+    let rows: Vec<Vec<usize>> = (0..combos)
+        .map(|c| {
+            isa.tree
+                .opcodes
+                .iter()
+                .map(|op| {
+                    if op.instr == usize::MAX {
+                        wb
+                    } else {
+                        wb + fetched_bytes_combo(isa, &isa.instrs[op.instr], c)
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    if rows.iter().all(|r| *r == rows[0]) {
+        vec![rows[0].clone()]
+    } else {
+        rows
+    }
 }
 
 /// A synthetic unsigned 64bit type for template placeholders that name a decode variable rather

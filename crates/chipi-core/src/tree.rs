@@ -26,6 +26,7 @@ pub enum Lowering {
     Residual,
     Inline,
     Sparse,
+    Table,
 }
 
 impl Lowering {
@@ -35,6 +36,7 @@ impl Lowering {
             Lowering::Residual => "residual-match",
             Lowering::Inline => "inline",
             Lowering::Sparse => "sparse-match",
+            Lowering::Table => "secondary-table",
         }
     }
 }
@@ -88,6 +90,348 @@ pub enum Residual {
         lowering: Lowering,
         arms: Vec<SparseArm>,
     },
+    /// A dense secondary table over `key`, built from a long verify chain: every entry holds the
+    /// arms of that chain which can still match a word with that key value, reduced to a
+    /// [`Node`]. Entries that still hold several arms may split again on another key.
+    Table { key: TableKey, entries: Vec<Node> },
+}
+
+/// The bits a secondary table is indexed by: one contiguous range, or two when no single range
+/// tells the arms apart well enough (`parts[0]` forms the high bits of the index, `parts[1]`
+/// the low bits). Every part lies outside the primary key and every enclosing table's key.
+#[derive(Clone, Debug)]
+pub struct TableKey {
+    pub parts: Vec<SelKey>,
+}
+
+impl TableKey {
+    pub fn width(&self) -> u16 {
+        self.parts.iter().map(|p| p.range.width()).sum()
+    }
+
+    pub fn mask(&self) -> u64 {
+        self.parts.iter().fold(0, |m, p| m | p.range.mask())
+    }
+
+    /// The table index of `word`.
+    pub fn index(&self, word: u64) -> u64 {
+        self.parts.iter().fold(0, |acc, p| {
+            let w = p.range.width();
+            (acc << w) | ((word >> p.range.lo) & low_mask(w))
+        })
+    }
+
+    /// The word bits that index `k` stands for (the inverse of [`TableKey::index`] on the key's
+    /// bits, zero elsewhere).
+    pub fn expand(&self, mut k: u64) -> u64 {
+        let mut word = 0;
+        for p in self.parts.iter().rev() {
+            let w = p.range.width();
+            word |= (k & low_mask(w)) << p.range.lo;
+            k >>= w;
+        }
+        word
+    }
+
+    /// The parts' names joined with `+`, high part first.
+    pub fn name(&self) -> String {
+        self.parts
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>()
+            .join("+")
+    }
+}
+
+fn low_mask(w: u16) -> u64 {
+    if w >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << w) - 1
+    }
+}
+
+/// One entry of a secondary table (see [`Residual::Table`]).
+#[derive(Clone, Debug)]
+pub enum Node {
+    /// No chain arm can match a word with this key value.
+    Invalid,
+    /// Exactly one arm can match, and every bit it fixes is covered by the keys already looked
+    /// up on the way here: no further compare is needed.
+    Leaf(usize),
+    /// The arms that can match, in chain order; `(word & mask) == val` (and the guard, when
+    /// `check_guard` is set) picks the first one that holds, else invalid.
+    Chain(Vec<SparseArm>),
+    /// A further dense table over another key.
+    Table { key: TableKey, entries: Vec<Node> },
+}
+
+impl Node {
+    /// Every chain arm reachable from this node, depth first.
+    pub fn arms(&self) -> Vec<&SparseArm> {
+        match self {
+            Node::Invalid | Node::Leaf(_) => Vec::new(),
+            Node::Chain(arms) => arms.iter().collect(),
+            Node::Table { entries, .. } => entries.iter().flat_map(|e| e.arms()).collect(),
+        }
+    }
+}
+
+impl Residual {
+    /// Every chain arm of this residual, including those inside secondary tables.
+    pub fn arms(&self) -> Vec<&SparseArm> {
+        match self {
+            Residual::Keyed { .. } => Vec::new(),
+            Residual::Sparse { arms, .. } => arms.iter().collect(),
+            Residual::Table { entries, .. } => entries.iter().flat_map(|e| e.arms()).collect(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- flattening
+
+/// The widest secondary key (table entries = 2^bits). Keyed residuals up to this width are
+/// flattened to tables too; wider ones stay a compare in code.
+pub const MAX_SECONDARY_BITS: u16 = 10;
+
+/// One primary slot of a flattened tree: the secondary key bits to gather (two ranges, each
+/// possibly empty) and where that slot's entry block starts in [`Flat::entries`]. The index
+/// into the block is `((word >> lo1) & mask(w1)) << w2 | ((word >> lo2) & mask(w2))`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Desc {
+    pub lo1: u16,
+    pub w1: u16,
+    pub lo2: u16,
+    pub w2: u16,
+    pub off: usize,
+}
+
+impl Desc {
+    fn stub(off: usize) -> Desc {
+        Desc {
+            lo1: 0,
+            w1: 0,
+            lo2: 0,
+            w2: 0,
+            off,
+        }
+    }
+
+    fn of(key: &TableKey, off: usize) -> Desc {
+        let (lo1, w1) = (key.parts[0].range.lo, key.parts[0].range.width());
+        let (lo2, w2) = key
+            .parts
+            .get(1)
+            .map_or((0, 0), |p| (p.range.lo, p.range.width()));
+        Desc {
+            lo1,
+            w1,
+            lo2,
+            w2,
+            off,
+        }
+    }
+
+    /// The number of entries in this slot's block.
+    pub fn block_len(&self) -> usize {
+        1usize << (self.w1 + self.w2)
+    }
+}
+
+/// One flattened table entry. With `id` below the opcode count it is the result once
+/// `(word & mask) == val` holds (invalid otherwise; a leaf has `mask == 0`). An `id` of
+/// `base + j` instead runs [`Flat::code`]`[j]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub mask: u64,
+    pub val: u64,
+    pub id: usize,
+}
+
+/// A table entry that needs code of its own.
+#[derive(Clone, Debug)]
+pub enum Code<'a> {
+    /// A keyed residual too wide for a table: a match on the key value.
+    Keyed {
+        key: &'a SelKey,
+        arms: &'a [(u64, usize)],
+        default: usize,
+    },
+    /// A verify chain (several arms, or a guard-checked one).
+    Chain(&'a [SparseArm]),
+    /// A nested table whose block starts at `off` in [`Flat::entries`].
+    Table { key: &'a TableKey, off: usize },
+}
+
+/// A tree laid out as data for the generated classifier: `descs[primary]` says which entry
+/// block to index with which bits, the entry verifies its fixed bits and yields the opcode, and
+/// only the entries that cannot be expressed that way route to a `code` node. Nested tables
+/// live in the same `entries` array at their own offset.
+pub struct Flat<'a> {
+    pub descs: Vec<Desc>,
+    pub entries: Vec<Entry>,
+    pub code: Vec<Code<'a>>,
+}
+
+impl<'a> Flat<'a> {
+    /// The code sentinels (`base + j`) that occur in `entries[off..off + len]`, ascending.
+    pub fn sentinels(&self, off: usize, len: usize, base: usize) -> Vec<usize> {
+        let mut v: Vec<usize> = self.entries[off..off + len]
+            .iter()
+            .map(|e| e.id)
+            .filter(|&id| id >= base)
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// The code sentinels reachable straight from a primary slot's block, ascending.
+    pub fn top_sentinels(&self, base: usize) -> Vec<usize> {
+        let mut v: Vec<usize> = self
+            .descs
+            .iter()
+            .flat_map(|d| self.sentinels(d.off, d.block_len(), base))
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    fn stub(&mut self, stubs: &mut Vec<(usize, usize)>, id: usize) -> usize {
+        if let Some((_, off)) = stubs.iter().find(|(i, _)| *i == id) {
+            return *off;
+        }
+        let off = self.entries.len();
+        self.entries.push(Entry {
+            mask: 0,
+            val: 0,
+            id,
+        });
+        stubs.push((id, off));
+        off
+    }
+
+    fn place_table(&mut self, base: usize, nodes: &'a [Node]) -> usize {
+        let off = self.entries.len();
+        self.entries.extend(
+            std::iter::repeat(Entry {
+                mask: 0,
+                val: 0,
+                id: 0,
+            })
+            .take(nodes.len()),
+        );
+        for (i, n) in nodes.iter().enumerate() {
+            let e = match n {
+                Node::Invalid => Entry {
+                    mask: 0,
+                    val: 0,
+                    id: 0,
+                },
+                Node::Leaf(id) => Entry {
+                    mask: 0,
+                    val: 0,
+                    id: *id,
+                },
+                Node::Chain(arms) if arms.len() == 1 && !arms[0].check_guard => Entry {
+                    mask: arms[0].mask,
+                    val: arms[0].val,
+                    id: arms[0].opcode,
+                },
+                Node::Chain(arms) => {
+                    let j = self.code.len();
+                    self.code.push(Code::Chain(arms));
+                    Entry {
+                        mask: 0,
+                        val: 0,
+                        id: base + j,
+                    }
+                }
+                Node::Table { key, entries } => {
+                    let j = self.code.len();
+                    self.code.push(Code::Table { key, off: 0 });
+                    let nested = self.place_table(base, entries);
+                    self.code[j] = Code::Table { key, off: nested };
+                    Entry {
+                        mask: 0,
+                        val: 0,
+                        id: base + j,
+                    }
+                }
+            };
+            self.entries[off + i] = e;
+        }
+        off
+    }
+}
+
+impl Tree {
+    /// Lay the tree out as data (see [`Flat`]). Deterministic: code nodes are numbered in slot
+    /// order, nested tables depth first.
+    pub fn flatten(&self) -> Flat<'_> {
+        let base = self.opcode_count();
+        let mut f = Flat {
+            descs: Vec::with_capacity(self.slots.len()),
+            entries: Vec::new(),
+            code: Vec::new(),
+        };
+        let mut stubs: Vec<(usize, usize)> = Vec::new();
+
+        for slot in &self.slots {
+            let desc = match slot {
+                Slot::Invalid => Desc::stub(f.stub(&mut stubs, 0)),
+                Slot::Leaf(id) => Desc::stub(f.stub(&mut stubs, *id)),
+                Slot::Residual(ri) => match &self.residuals[*ri] {
+                    Residual::Keyed {
+                        key, arms, default, ..
+                    } if key.range.width() <= MAX_SECONDARY_BITS => {
+                        let off = f.entries.len();
+                        for k in 0..(1u64 << key.range.width()) {
+                            let id = arms
+                                .iter()
+                                .find(|(kv, _)| *kv == k)
+                                .map_or(*default, |(_, id)| *id);
+                            f.entries.push(Entry {
+                                mask: 0,
+                                val: 0,
+                                id,
+                            });
+                        }
+                        Desc {
+                            lo1: key.range.lo,
+                            w1: key.range.width(),
+                            lo2: 0,
+                            w2: 0,
+                            off,
+                        }
+                    }
+                    Residual::Keyed {
+                        key, arms, default, ..
+                    } => {
+                        let j = f.code.len();
+                        f.code.push(Code::Keyed {
+                            key,
+                            arms,
+                            default: *default,
+                        });
+                        Desc::stub(f.stub(&mut stubs, base + j))
+                    }
+                    Residual::Sparse { arms, .. } => {
+                        let j = f.code.len();
+                        f.code.push(Code::Chain(arms));
+                        Desc::stub(f.stub(&mut stubs, base + j))
+                    }
+                    Residual::Table { key, entries } => {
+                        let off = f.place_table(base, entries);
+                        Desc::of(key, off)
+                    }
+                },
+            };
+            f.descs.push(desc);
+        }
+        f
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -446,7 +790,7 @@ fn build_residual(r: &Resolved, cands: &[&Leaf], p_mask: u64) -> Result<Residual
         // Key collisions: if guards can separate every colliding group, fall back to a
         // sparse chain over the whole slot; otherwise report the collisions.
         if groups.iter().all(|(_, g)| guard_separable(g)) {
-            return build_sparse(cands, p_mask);
+            return build_sparse(r, cands, p_mask);
         }
 
         let mut errs = Vec::new();
@@ -465,10 +809,10 @@ fn build_residual(r: &Resolved, cands: &[&Leaf], p_mask: u64) -> Result<Residual
         return Err(errs);
     }
 
-    build_sparse(cands, p_mask)
+    build_sparse(r, cands, p_mask)
 }
 
-fn build_sparse(cands: &[&Leaf], p_mask: u64) -> Result<Residual, Vec<Diag>> {
+fn build_sparse(r: &Resolved, cands: &[&Leaf], p_mask: u64) -> Result<Residual, Vec<Diag>> {
     let mut errs = Vec::new();
 
     // Detect pairs that can match the same word with no strict-superset relationship. Such a
@@ -521,7 +865,7 @@ fn build_sparse(cands: &[&Leaf], p_mask: u64) -> Result<Residual, Vec<Diag>> {
             .then(a.decl.cmp(&b.decl))
             .then(a.name.cmp(&b.name))
     });
-    let arms = ordered
+    let arms: Vec<SparseArm> = ordered
         .iter()
         .map(|l| SparseArm {
             mask: l.fixed_mask & !p_mask,
@@ -531,14 +875,241 @@ fn build_sparse(cands: &[&Leaf], p_mask: u64) -> Result<Residual, Vec<Diag>> {
         })
         .collect();
 
-    if errs.is_empty() {
-        Ok(Residual::Sparse {
-            lowering: Lowering::Sparse,
-            arms,
-        })
-    } else {
-        Err(errs)
+    if !errs.is_empty() {
+        return Err(errs);
     }
+
+    // A chain costs one compare per arm walked; a dense table over the bits that tell the
+    // arms apart replaces most of that with one load.
+    if let Some((key, entries)) = table_for(r, &arms, p_mask, 1) {
+        return Ok(Residual::Table { key, entries });
+    }
+
+    Ok(Residual::Sparse {
+        lowering: Lowering::Sparse,
+        arms,
+    })
+}
+
+/// Chains up to this long stay linear unless a narrow key resolves them outright: a table that
+/// still leaves compares behind would not save enough to pay for it.
+const CHAIN_LIMIT: usize = 3;
+/// A short chain becomes a table only over a key this wide or narrower (at most 16 entries), and
+/// only when every entry comes out as a leaf or a single verify: that trades the chain's
+/// unpredictable compares for one load without bloating the tables.
+const SHORT_SPLIT_BITS: u16 = 4;
+/// Secondary tables nest at most this deep below the primary table.
+const MAX_SECONDARY_DEPTH: usize = 3;
+
+/// The table lowering for `arms` when it pays (see `CHAIN_LIMIT` and `SHORT_SPLIT_BITS`), else
+/// `None` to keep the chain.
+fn table_for(
+    r: &Resolved,
+    arms: &[SparseArm],
+    consumed: u64,
+    depth: usize,
+) -> Option<(TableKey, Vec<Node>)> {
+    if arms.len() < 2 || depth > MAX_SECONDARY_DEPTH {
+        return None;
+    }
+    let (key, entries) = split_table(r, arms, consumed, depth)?;
+    let resolved = entries.iter().all(|n| match n {
+        Node::Invalid | Node::Leaf(_) => true,
+        Node::Chain(c) => c.len() == 1,
+        Node::Table { .. } => false,
+    });
+    if arms.len() > CHAIN_LIMIT || (resolved && key.width() <= SHORT_SPLIT_BITS) {
+        Some((key, entries))
+    } else {
+        None
+    }
+}
+
+/// A scored table-key candidate: `(longest chain, key width, total arms)`, the key, and the arm
+/// indices per entry.
+type Candidate = ((usize, u16, usize), TableKey, Vec<Vec<usize>>);
+
+/// Find a key that splits `arms` into short per-entry chains, and build the table over it.
+///
+/// `consumed` holds every bit already decided by the primary key and enclosing tables; keys
+/// are chosen among contiguous ranges outside it, alone or paired with a second range when
+/// that separates arms the first leaves together. Among candidates the one with the shortest
+/// longest entry chain wins, then the narrowest, then the one with the least total chain
+/// length: the first two bound the compares left per decode, the rest keep the choice
+/// deterministic. `None` when no key separates any pair of arms.
+fn split_table(
+    r: &Resolved,
+    arms: &[SparseArm],
+    consumed: u64,
+    depth: usize,
+) -> Option<(TableKey, Vec<Node>)> {
+    let window = r.decoder.unit_bits as u16;
+    let max = MAX_SECONDARY_BITS.min(window);
+
+    // One single-range candidate per width: the position telling the most arm pairs apart.
+    let mut candidates: Vec<TableKey> = Vec::new();
+    for w in 1..=max {
+        if let Some(range) = best_range(arms, consumed, window, w, &[]) {
+            candidates.push(TableKey {
+                parts: vec![sel_key(r, range)],
+            });
+        }
+    }
+
+    // Two-range candidates: extend each single with the range that best separates the pairs
+    // it still leaves in one entry.
+    let singles = candidates.clone();
+    for one in &singles {
+        let r1 = one.parts[0].range;
+        let layout = entry_layout(arms, one);
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        for entry in &layout {
+            for (x, &i) in entry.iter().enumerate() {
+                for &j in &entry[x + 1..] {
+                    pairs.push((i, j));
+                }
+            }
+        }
+        pairs.sort_unstable();
+        pairs.dedup();
+        if pairs.is_empty() {
+            continue;
+        }
+        for w2 in 1..=(max - r1.width()) {
+            if let Some(r2) = best_range(arms, consumed | r1.mask(), window, w2, &pairs) {
+                candidates.push(TableKey {
+                    parts: vec![one.parts[0].clone(), sel_key(r, r2)],
+                });
+            }
+        }
+    }
+
+    // Exact entry layout per candidate; pick by longest chain, then width, then total.
+    let mut chosen: Option<Candidate> = None;
+    for key in candidates {
+        let layout = entry_layout(arms, &key);
+        let longest = layout.iter().map(Vec::len).max().unwrap_or(0);
+        if longest >= arms.len() {
+            continue; // separates nothing
+        }
+        let total: usize = layout.iter().map(Vec::len).sum();
+        let score = (longest, key.width(), total);
+        if chosen.as_ref().map_or(true, |(s, _, _)| score < *s) {
+            chosen = Some((score, key, layout));
+        }
+    }
+    let (_, key, layout) = chosen?;
+
+    let now_consumed = consumed | key.mask();
+    let entries = layout
+        .iter()
+        .map(|idx| {
+            let mut sub: Vec<SparseArm> = idx.iter().map(|&i| arms[i].clone()).collect();
+            // Arms after one that always matches here are unreachable.
+            if let Some(cut) = sub
+                .iter()
+                .position(|a| (a.mask & !now_consumed) == 0 && !a.check_guard)
+            {
+                sub.truncate(cut + 1);
+            }
+            match sub.as_slice() {
+                [] => Node::Invalid,
+                [only] if (only.mask & !now_consumed) == 0 && !only.check_guard => {
+                    Node::Leaf(only.opcode)
+                }
+                _ => match table_for(r, &sub, now_consumed, depth + 1) {
+                    Some((key, entries)) => Node::Table { key, entries },
+                    None => Node::Chain(sub),
+                },
+            }
+        })
+        .collect();
+
+    Some((key, entries))
+}
+
+/// Can arms `a` and `b` match the same word, looking only at the bits of `key_mask`?
+fn shares(a: &SparseArm, b: &SparseArm, key_mask: u64) -> bool {
+    ((a.mask & b.mask & key_mask) & (a.val ^ b.val)) == 0
+}
+
+/// The `w`-bit range outside `consumed` whose bits tell the most arm pairs apart (ties: the
+/// least total entry-chain length, then the lowest position). With `pairs` given, only those
+/// pairs count and a range that separates none of them is no candidate.
+fn best_range(
+    arms: &[SparseArm],
+    consumed: u64,
+    window: u16,
+    w: u16,
+    pairs: &[(usize, usize)],
+) -> Option<BitRange> {
+    let mut best: Option<(usize, u128, BitRange)> = None;
+    for lo in 0..=(window - w) {
+        let range = BitRange { lo, hi: lo + w - 1 };
+        let key_mask = range.mask();
+        if key_mask & consumed != 0 {
+            continue;
+        }
+        let shared = if pairs.is_empty() {
+            let mut n = 0;
+            for (i, a) in arms.iter().enumerate() {
+                for b in &arms[i + 1..] {
+                    if shares(a, b, key_mask) {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        } else {
+            let n = pairs
+                .iter()
+                .filter(|(i, j)| shares(&arms[*i], &arms[*j], key_mask))
+                .count();
+            if n == pairs.len() {
+                continue;
+            }
+            n
+        };
+        let work: u128 = arms
+            .iter()
+            .map(|a| 1u128 << (w - (a.mask & key_mask).count_ones() as u16))
+            .sum();
+        if best
+            .as_ref()
+            .map_or(true, |(s, k, _)| (shared, work) < (*s, *k))
+        {
+            best = Some((shared, work, range));
+        }
+    }
+    best.map(|(_, _, range)| range)
+}
+
+fn sel_key(r: &Resolved, range: BitRange) -> SelKey {
+    let name =
+        selector_named(r, range).unwrap_or_else(|| format!("bits[{}:{}]", range.hi, range.lo));
+    SelKey { name, range }
+}
+
+/// For every value of `key`, the indices (chain order) of the arms that can match a word with
+/// that value: arms fixing no bit of the key appear in every entry.
+fn entry_layout(arms: &[SparseArm], key: &TableKey) -> Vec<Vec<usize>> {
+    let key_mask = key.mask();
+    let n = 1usize << key.width();
+    let fixed: Vec<(u64, u64)> = arms
+        .iter()
+        .map(|a| (a.mask & key_mask, a.val & a.mask & key_mask))
+        .collect();
+    (0..n as u64)
+        .map(|k| {
+            let bits = key.expand(k);
+            fixed
+                .iter()
+                .enumerate()
+                .filter(|(_, (m, want))| (bits & m) == *want)
+                .map(|(i, _)| i)
+                .collect()
+        })
+        .collect()
 }
 
 /// Can guards decide between these candidates? True when at most one is unguarded (the guarded

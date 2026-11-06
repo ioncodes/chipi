@@ -661,10 +661,65 @@ fn cmd_dump_tree(args: &[String]) -> Result<(), String> {
                     );
                 }
             }
+            Residual::Table { key, entries } => {
+                print!("    #{ri}: ");
+                dump_table(t, key, entries, 9);
+            }
         }
     }
 
     println!("unmapped primary keys -> decode_invalid: {}", t.n_invalid);
 
     Ok(())
+}
+
+/// Print a secondary table and its entries, nested tables indented by `indent` more columns.
+fn dump_table(
+    t: &chipi_core::tree::Tree,
+    key: &chipi_core::tree::TableKey,
+    entries: &[chipi_core::tree::Node],
+    indent: usize,
+) {
+    use chipi_core::tree::Node;
+
+    let direct = entries
+        .iter()
+        .filter(|e| matches!(e, Node::Leaf(_)))
+        .count();
+    let chains = entries
+        .iter()
+        .filter(|e| matches!(e, Node::Chain(_)))
+        .count();
+    let nested = entries
+        .iter()
+        .filter(|e| matches!(e, Node::Table { .. }))
+        .count();
+    println!(
+        "table {} ({} bits)  lowering={}  entries={} (direct={direct} chains={chains} tables={nested})",
+        key.name(),
+        key.width(),
+        chipi_core::tree::Lowering::Table.label(),
+        entries.len()
+    );
+
+    let pad = " ".repeat(indent);
+    for (k, e) in entries.iter().enumerate() {
+        match e {
+            Node::Invalid => {}
+            Node::Leaf(id) => println!("{pad}[{k:#x}] -> {}", t.opcodes[*id].name),
+            Node::Chain(arms) => {
+                println!("{pad}[{k:#x}] -> chain arms={}", arms.len());
+                for arm in arms {
+                    println!(
+                        "{pad}    (word & {:#x}) == {:#x} -> {}",
+                        arm.mask, arm.val, t.opcodes[arm.opcode].name
+                    );
+                }
+            }
+            Node::Table { key, entries } => {
+                print!("{pad}[{k:#x}] -> ");
+                dump_table(t, key, entries, indent + 4);
+            }
+        }
+    }
 }
