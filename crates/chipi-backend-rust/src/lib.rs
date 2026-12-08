@@ -1304,7 +1304,14 @@ fn ops_dispatch(isa: &Isa, m: &Model) -> String {
         "    #[allow(unused_variables)]\n    fn on_invalid(&mut self, inst: Instruction) {}\n}\n\n",
     );
 
-    let _ = writeln!(s, "#[inline]\npub fn dispatch_ops<H: Ops>({cp}h: &mut H, inst: Instruction) {{\n    match classify({ca}inst.0) {{");
+    let _ = writeln!(
+        s,
+        "#[inline]\npub fn dispatch_ops<H: Ops>({cp}h: &mut H, inst: Instruction) {{\n    dispatch_ops_id(h, classify({ca}inst.0), inst);\n}}\n"
+    );
+    s.push_str(
+        "/// Dispatch an opcode id from `classify` without classifying again, for decode caches.\n",
+    );
+    s.push_str("#[inline]\npub fn dispatch_ops_id<H: Ops>(h: &mut H, id: usize, inst: Instruction) {\n    match id {\n");
     for &idx in &isa.instr_order() {
         let inst = &isa.instrs[idx];
         if let Some((group, variant)) = m.grouped.get(&inst.name) {
