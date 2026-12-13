@@ -16,6 +16,7 @@
 //! variants carry real mode and context values.
 
 mod exprgen;
+mod lookup;
 mod names;
 
 /// Map a name to a valid Rust identifier. Re-exported so dependents (e.g. `chipi-macros`) use the
@@ -78,12 +79,17 @@ fn emit_newtype(isa: &Isa) -> String {
     s.push_str(&preamble(&m));
     s.push_str(&opcode_consts(isa));
     s.push_str(&axis_consts(isa, &m));
-    s.push_str(&classify(isa, &m));
+    let plan = lookup::Plan::build(isa);
+    let classifier = match &plan {
+        Some(p) => p.emit(isa, &m),
+        None => classify(isa, &m),
+    };
+    s.push_str(&classifier);
     s.push_str(&handle_impl(isa, &m));
     s.push_str(&user_fns(isa));
     s.push_str(&computed_accessors(isa));
-    s.push_str(&decode_dispatch(isa, &m));
-    s.push_str(&ops_dispatch(isa, &m));
+    s.push_str(&decode_dispatch(isa, &m, plan.as_ref()));
+    s.push_str(&ops_dispatch(isa, &m, plan.as_ref()));
 
     if isa.prefix.is_some() {
         s.push_str(&prefix_scan(isa, &m));
@@ -750,6 +756,10 @@ fn axis_tables(isa: &Isa) -> String {
 }
 
 fn classify(isa: &Isa, m: &Model) -> String {
+    tree_classifier(isa, m, "pub fn classify")
+}
+
+fn tree_classifier(isa: &Isa, m: &Model, declaration: &str) -> String {
     let handle = isa.handle_ty();
     let mut s = String::new();
 
@@ -876,12 +886,12 @@ fn classify(isa: &Isa, m: &Model) -> String {
                  /// was seen). Use `classify_with` after a prefix scan.\n",
             );
         }
-        let _ = writeln!(s, "#[inline]\npub fn classify(word: {handle}) -> usize {{");
+        let _ = writeln!(s, "#[inline]\n{declaration}(word: {handle}) -> usize {{");
         s.push_str("    let __id = classify_raw(word);\n    match __id {\n");
         s.push_str(&guard_arms(isa, &subst, &[]));
         s.push_str("        _ => __id,\n    }\n}\n\n");
     } else {
-        let _ = writeln!(s, "#[inline]\npub fn classify(word: {handle}) -> usize {{");
+        let _ = writeln!(s, "#[inline]\n{declaration}(word: {handle}) -> usize {{");
         s.push_str(&routing_body(isa, &isa.tree, "PRIMARY", &subst, &[]));
         s.push_str("}\n\n");
     }
@@ -1140,7 +1150,34 @@ fn computed_accessors(isa: &Isa) -> String {
     s
 }
 
-fn decode_dispatch(isa: &Isa, m: &Model) -> String {
+/// The `length` arms in order, each returning its width when its condition holds.
+fn length_arms(isa: &Isa, len: &Length) -> String {
+    let mut s = String::new();
+    for arm in &len.arms {
+        match &arm.cond {
+            Some(c) => {
+                let scope = Scope::Computed {
+                    fields: &[],
+                    window: isa.window_bits(),
+                    base: "word",
+                    vars: &[],
+                };
+                let _ = writeln!(
+                    s,
+                    "    if ({}) != 0 {{ return {}; }}",
+                    emit_value(c, &scope),
+                    arm.bits
+                );
+            }
+            None => {
+                let _ = writeln!(s, "    {}", arm.bits);
+            }
+        }
+    }
+    s
+}
+
+fn decode_dispatch(isa: &Isa, m: &Model, plan: Option<&lookup::Plan>) -> String {
     let handle = isa.handle_ty();
     let mut s = String::new();
 
@@ -1150,27 +1187,10 @@ fn decode_dispatch(isa: &Isa, m: &Model) -> String {
             s,
             "#[inline]\npub fn inst_len_bits(word: {handle}) -> u16 {{"
         );
-        for arm in &len.arms {
-            match &arm.cond {
-                Some(c) => {
-                    let scope = Scope::Computed {
-                        fields: &[],
-                        window: isa.window_bits(),
-                        base: "word",
-                        vars: &[],
-                    };
-                    let _ = writeln!(
-                        s,
-                        "    if ({}) != 0 {{ return {}; }}",
-                        emit_value(c, &scope),
-                        arm.bits
-                    );
-                }
-                None => {
-                    let _ = writeln!(s, "    {}", arm.bits);
-                }
-            }
-        }
+        let body = plan
+            .and_then(lookup::Plan::inst_len)
+            .unwrap_or_else(|| length_arms(isa, len));
+        s.push_str(&body);
         s.push_str("}\n");
 
         let _ = writeln!(s, "#[inline]\npub fn inst_len(word: {handle}) -> u8 {{ inst_len_bits(word).div_ceil(8) as u8 }}");
@@ -1240,7 +1260,15 @@ fn combo_threads(m: &Model) -> (&'static str, &'static str) {
     }
 }
 
-fn ops_dispatch(isa: &Isa, m: &Model) -> String {
+fn ops_call(m: &Model, name: &str) -> String {
+    if let Some((group, variant)) = m.grouped.get(name) {
+        format!("h.{}({}Kind::{variant}, inst)", ident(group), pascal(group))
+    } else {
+        format!("h.{}(inst)", ident(name))
+    }
+}
+
+fn ops_dispatch(isa: &Isa, m: &Model, plan: Option<&lookup::Plan>) -> String {
     let handle = isa.handle_ty();
     let (cp, ca) = combo_threads(m);
 
@@ -1304,9 +1332,12 @@ fn ops_dispatch(isa: &Isa, m: &Model) -> String {
         "    #[allow(unused_variables)]\n    fn on_invalid(&mut self, inst: Instruction) {}\n}\n\n",
     );
 
+    let body = plan
+        .and_then(|p| p.dispatch(isa, m))
+        .unwrap_or_else(|| format!("    dispatch_ops_id(h, classify({ca}inst.0), inst);"));
     let _ = writeln!(
         s,
-        "#[inline]\npub fn dispatch_ops<H: Ops>({cp}h: &mut H, inst: Instruction) {{\n    dispatch_ops_id(h, classify({ca}inst.0), inst);\n}}\n"
+        "#[inline]\npub fn dispatch_ops<H: Ops>({cp}h: &mut H, inst: Instruction) {{\n{body}\n}}\n"
     );
     s.push_str(
         "/// Dispatch an opcode id from `classify` without classifying again, for decode caches.\n",
@@ -1314,22 +1345,12 @@ fn ops_dispatch(isa: &Isa, m: &Model) -> String {
     s.push_str("#[inline]\npub fn dispatch_ops_id<H: Ops>(h: &mut H, id: usize, inst: Instruction) {\n    match id {\n");
     for &idx in &isa.instr_order() {
         let inst = &isa.instrs[idx];
-        if let Some((group, variant)) = m.grouped.get(&inst.name) {
-            let _ = writeln!(
-                s,
-                "        opcode::{} => h.{}({}Kind::{variant}, inst),",
-                const_name(&inst.name),
-                ident(group),
-                pascal(group)
-            );
-        } else {
-            let _ = writeln!(
-                s,
-                "        opcode::{} => h.{}(inst),",
-                const_name(&inst.name),
-                ident(&inst.name)
-            );
-        }
+        let _ = writeln!(
+            s,
+            "        opcode::{} => {},",
+            const_name(&inst.name),
+            ops_call(m, &inst.name)
+        );
     }
     s.push_str("        _ => h.on_invalid(inst),\n    }\n}\n");
 
@@ -2195,10 +2216,14 @@ fn disasm_ctx_support(isa: &Isa, m: &Model) -> String {
     }
 
     s.push_str("/// Total byte length of the instruction at `word` (window + fetched operands).\n");
-    let _ = writeln!(
-        s,
-        "#[inline]\npub fn stream_len({lp}word: {handle}) -> u8 {{ stream_len_of({la}classify({la}word)) }}\n"
-    );
+    if let Some(code) = lookup::byte_lengths(isa, m, &lens) {
+        s.push_str(&code);
+    } else {
+        let _ = writeln!(
+            s,
+            "#[inline]\npub fn stream_len({lp}word: {handle}) -> u8 {{ stream_len_of({la}classify({la}word)) }}\n"
+        );
+    }
     s
 }
 
